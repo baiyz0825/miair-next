@@ -458,9 +458,9 @@ class DLNARenderer:
         if self.abort_proxy_func:
             self.abort_proxy_func(self.udn)
 
-        # 停止后解除暂停屏蔽（暂停时会加入屏蔽集合）
-        if self.resume_proxy_func:
-            self.resume_proxy_func(self.udn)
+        # 保持代理屏蔽直到下一次 play() 主动解除。
+        # 部分小爱型号收到 MiNA stop 后仍会重新拉取同一 URL 从头播放；
+        # 立即解除屏蔽会让它马上重连并循环，导致停止失效。
 
         async with self._lock:
             if not self.speaker:
@@ -671,7 +671,10 @@ class DLNARenderer:
         else:
             # 没有预设下一首 — 模拟"自然播完"信号
             # 将位置设到曲末，让控制端判定为自然结束并自动推进播放列表
-            # 先停止当前播放，确保不会卡在最后三秒
+            # 自然播完后同样屏蔽代理，并进入用户停止态防止云端回写状态
+            self._user_stopped = True
+            if self.abort_proxy_func:
+                self.abort_proxy_func(self.udn)
             if self.speaker:
                 await self.speaker.stop()
                 log.info(f"[{self.friendly_name}] 已停止当前播放，模拟自然播完")

@@ -107,12 +107,15 @@ class DeviceServer:
         self._active_proxy_buffers: dict[asyncio.Task, str] = {}
         # 暂停中屏蔽集合：暂停时加入，播放/停止时移除，阻止音箱重连拉取音频
         self._paused_proxy_udns: set[str] = set()
+        # 未知时长直播流完整交付标记: udn -> buffer_id
+        self._stream_delivered: dict[str, str] = {}
         # 周期性缓冲清理任务
         self._buffer_cleanup_task: asyncio.Task | None = None
         # spool 大文件写入配置数据目录，避免 OpenWrt 等系统的 /tmp tmpfs
-        # 让“落盘”缓冲仍消耗大量 RAM。总预算上限 200MB，并尽量保留 32MB 空间。
+        # 让“落盘”缓冲仍消耗大量 RAM。总预算上限 384MB (可容纳 5 路以上
+        # 未知长度直播流的预留)，并尽量保留 32MB 空间。
         self._buffer_temp_dir = getattr(config, "conf_path", None)
-        self._max_buffer_memory = 200 * 1024 * 1024  # 名称保留兼容旧调用方
+        self._max_buffer_memory = 384 * 1024 * 1024  # 名称保留兼容旧调用方
         if self._buffer_temp_dir:
             try:
                 os.makedirs(self._buffer_temp_dir, exist_ok=True)
@@ -262,6 +265,12 @@ class DeviceServer:
             await asyncio.wait_for(buf._headers_event.wait(), timeout=timeout)
         except asyncio.TimeoutError:
             pass
+        # 未知长度的流式音频（如 MA 群组流）没有可信总时长。
+        # 即使缓冲已下载完，Chunked/VBR MP3 也可能缺少可靠时长；PyAV 只用
+        # 截断前缀按首帧码率估算，会把 131 秒误判成 52 秒并在中途“自然播完”。
+        # 保持 0 表示未知，让音频按真实 EOF 自然结束。
+        if buf.total_size <= 0:
+            return 0.0
         deadline = time.monotonic() + timeout
         while not buf.download_complete and not buf.error:
             if buf.contiguous_size >= _PROBE_MIN_BYTES or time.monotonic() >= deadline:
@@ -863,6 +872,7 @@ class DeviceServer:
     def abort_proxy_for_renderer(self, udn: str):
         """立即中止指定渲染器的所有活跃代理连接，并屏蔽后续重连请求"""
         self._paused_proxy_udns.add(udn)
+        self._stream_delivered.pop(udn, None)
         tasks = self._active_proxy_tasks.get(udn)
         if tasks:
             log.info(f"[{udn}] 正在中止 {len(tasks)} 个活跃的媒体代理连接...")
@@ -874,6 +884,7 @@ class DeviceServer:
     def resume_proxy_for_renderer(self, udn: str):
         """恢复渲染器的代理访问（播放/停止时调用）"""
         self._paused_proxy_udns.discard(udn)
+        self._stream_delivered.pop(udn, None)
 
     async def _handle_default_cover(self, request: web.Request) -> web.Response:
         """通用默认封面处理器。
@@ -890,6 +901,115 @@ class DeviceServer:
             return web.Response(status=404, text="Default cover not found")
         return web.Response(body=data, content_type="image/png")
 
+    async def _stream_incomplete_buffer(
+        self,
+        request: web.Request,
+        buf: MediaBuffer,
+        content_type: str,
+    ) -> web.StreamResponse:
+        """下载尚未完成时立即边缓冲边响应，避免音箱等首包超时暂停。"""
+        token = request.match_info.get("token", "")
+        entry = self._proxy_tokens.get(token)
+        buffer_id, _entry_offset, udn = entry if entry else ("", 0, "")
+        total_size = buf.total_size
+        range_header = request.headers.get("Range")
+        headers = {
+            "Content-Type": content_type,
+            "Accept-Ranges": "bytes" if total_size > 0 else "none",
+        }
+        status = 200
+        range_start = 0
+        range_end = total_size - 1 if total_size > 0 else None
+        if range_header and total_size > 0:
+            parsed = self._parse_range_header(range_header, total_size)
+            if parsed is None:
+                return web.Response(status=416, text="Range Not Satisfiable")
+            range_start, range_end = parsed
+            status = 206
+            headers["Content-Range"] = (
+                f"bytes {range_start}-{range_end}/{total_size}"
+            )
+            headers["Content-Length"] = str(range_end - range_start + 1)
+        elif total_size > 0:
+            headers["Content-Length"] = str(total_size)
+
+        response = web.StreamResponse(status=status, headers=headers)
+        if total_size <= 0:
+            # 小爱 DLNA 播放器对 Transfer-Encoding: chunked 兼容性差。
+            # MA 的 UGP 流本身就是无 Content-Length、靠连接关闭结束的，
+            # 这里保持同样的 close-delimited 语义，避免代理改写 chunked。
+            response.force_close()
+            response._length_check = False
+            response.headers["Connection"] = "close"
+            response.headers["Cache-Control"] = "no-cache"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["transferMode.dlna.org"] = "Streaming"
+        log.info(
+            f"流式代理开始: HTTP/{request.version.major}.{request.version.minor}, "
+            f"range={request.headers.get('Range')}, total={total_size or '?'}"
+        )
+        expected = (
+            range_end - range_start + 1 if range_end is not None else None
+        )
+        bytes_sent = 0
+        pos = range_start
+        try:
+            await response.prepare(request)
+            while True:
+                contiguous = buf.contiguous_size
+                if pos < contiguous:
+                    chunk_end = min(contiguous, pos + 256 * 1024)
+                    if range_end is not None:
+                        chunk_end = min(chunk_end, range_end + 1)
+                    chunk = await asyncio.to_thread(
+                        buf.read_range, pos, chunk_end - pos
+                    )
+                    if not chunk:
+                        raise ConnectionError(
+                            f"缓冲文件读取提前结束 ({pos}/{contiguous})"
+                        )
+                    await response.write(chunk)
+                    bytes_sent += len(chunk)
+                    pos += len(chunk)
+                    continue
+                if buf.error:
+                    raise ConnectionError(f"音频缓冲下载失败: {buf.error}")
+                if buf.download_complete:
+                    break
+                if not await buf.wait_for_data(pos, timeout=30.0):
+                    raise ConnectionError(f"等待音频数据超时 ({pos} bytes)")
+
+            if expected is not None and bytes_sent < expected:
+                raise ConnectionError(
+                    f"流式响应提前结束 ({bytes_sent}/{expected} bytes)"
+                )
+            log.info(f"流式代理完成: {bytes_sent} bytes")
+            await response.write_eof()
+            if udn and buf.download_complete and not buf.error and bytes_sent > 0:
+                renderer = self.renderers.get(udn)
+                if renderer is not None and renderer._track_duration <= 0:
+                    self._stream_delivered[udn] = buffer_id
+                    log.info(
+                        f"[{renderer.friendly_name}] 未知时长直播流已完整送达，等待收尾"
+                    )
+            return response
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, aiohttp.ClientError) as e:
+            if expected is None or bytes_sent < expected:
+                log.warning(
+                    f"流式代理连接中断: {bytes_sent}/"
+                    f"{expected if expected is not None else '?'} bytes ({e})"
+                )
+            return response
+        except Exception as e:
+            if expected is None or bytes_sent < expected:
+                log.error(
+                    f"流式代理响应失败 ({bytes_sent}/"
+                    f"{expected if expected is not None else '?'} bytes): {e}"
+                )
+            return response
+
     async def _handle_media_proxy(self, request: web.Request) -> web.StreamResponse:
         """媒体代理处理器 - 从内存缓冲提供音频，支持 Range/Seek"""
         token = request.match_info.get("token", "")
@@ -904,6 +1024,24 @@ class DeviceServer:
         if udn and udn in self._paused_proxy_udns:
             log.info(f"[{udn}] 暂停中，拒绝代理请求")
             return web.Response(status=403, text="Paused")
+
+        # 未知时长直播流已完整送达后，同一音箱再次从头拉同一缓冲，
+        # 说明音箱播到 EOF 后准备自动重播；按自然播完收尾并拒绝。
+        if udn and self._stream_delivered.get(udn) == buffer_id:
+            renderer = self.renderers.get(udn)
+            range_header = request.headers.get("Range") or ""
+            if (
+                renderer is not None
+                and renderer._track_duration <= 0
+                and base_offset == 0
+                and (not range_header or range_header.startswith("bytes=0-"))
+            ):
+                self._stream_delivered.pop(udn, None)
+                log.info(f"[{renderer.friendly_name}] 直播流已送至结尾，阻止尾流重播")
+                asyncio.get_running_loop().create_task(
+                    renderer.next_track(automatic=True)
+                )
+                return web.Response(status=403, text="Stream Ended")
 
         buf = self._media_buffers.get(buffer_id)
         if not buf:
@@ -942,6 +1080,18 @@ class DeviceServer:
             if renderer and renderer.speaker:
                 speaker = renderer.speaker.speaker
                 needs_conversion = speaker.needs_audio_conversion(buf.content_type)
+
+        # 未知长度的流式源可能在数十秒内持续生成；等完整下载再响应会让
+        # 小爱在约 10 秒无首包后自动暂停。头信息就绪后先开始增量转发。
+        if not needs_conversion and base_offset == 0 and not buf.download_complete:
+            await buf.wait_for_headers(timeout=15)
+            if buf.error:
+                log.error(f"音频缓冲未就绪: {buf.error}")
+                return web.Response(status=502, text="Buffer Error")
+            if not buf.download_complete:
+                return await self._stream_incomplete_buffer(
+                    request, buf, buf.content_type
+                )
 
         # 等待下载完成
         await buf.wait_for_completion(timeout=120)
@@ -1546,6 +1696,34 @@ class DeviceServer:
         }.get(speaker_status, TRANSPORT_STATE_STOPPED)
 
         if renderer.transport_state == new_state:
+            return
+
+        # 控制端已明确 Stop：保持 STOPPED，不让云端巡检把旧 PLAYING/PAUSED
+        # 同步回来（MiAir 的停止常以 pause 下发，云端会持续上报暂停）。
+        # 下一次 play() 会清除 _user_stopped，恢复常规同步。
+        if (
+            renderer._user_stopped
+            and renderer.transport_state == TRANSPORT_STATE_STOPPED
+            and new_state in (TRANSPORT_STATE_PLAYING, TRANSPORT_STATE_PAUSED)
+        ):
+            return
+
+        # 未知时长直播流已完整送达：音箱上报暂停/停止说明它已播到结尾，
+        # 转为自然播完并进入停止态，而不是按普通暂停保持。
+        current_buffer = self._url_to_buffer.get(getattr(renderer, "current_uri", ""))
+        if (
+            current_buffer
+            and self._stream_delivered.get(udn) == current_buffer
+            and new_state != TRANSPORT_STATE_PLAYING
+            and renderer.transport_state == TRANSPORT_STATE_PLAYING
+            and not renderer._user_stopped
+        ):
+            self._stream_delivered.pop(udn, None)
+            log.info(
+                f"[{renderer.friendly_name}] 直播流播放到结尾，"
+                f"按自然播完处理（云端状态 {new_state}）"
+            )
+            await renderer.next_track(automatic=True)
             return
 
         # music-api 机型 pause=player_stop: 音箱在暂停期间持续上报 STOPPED,

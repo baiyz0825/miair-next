@@ -65,10 +65,11 @@ def test_buffer_count_limit_does_not_evict_active_sources():
 
 def test_incomplete_downloads_reserve_worst_case_memory():
     server = DeviceServer("127.0.0.1", 8200)
+    reserve = 64 * 1024 * 1024
+    count = server._max_buffer_memory // reserve
     server._media_buffers = {
-        "first": MediaBuffer("http://media.local/first.mp3"),
-        "second": MediaBuffer("http://media.local/second.mp3"),
-        "third": MediaBuffer("http://media.local/third.mp3"),
+        f"incomplete-{index}": MediaBuffer(f"http://media.local/{index}.mp3")
+        for index in range(count)
     }
 
     assert server._cleanup_old_buffers() is False

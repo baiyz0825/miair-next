@@ -7,7 +7,11 @@ music-api 机型 pause=player_stop: 音箱在暂停期间持续上报 STOPPED,
 
 import asyncio
 
-from app.engine.const import TRANSPORT_STATE_PAUSED, TRANSPORT_STATE_PLAYING
+from app.engine.const import (
+    TRANSPORT_STATE_PAUSED,
+    TRANSPORT_STATE_PLAYING,
+    TRANSPORT_STATE_STOPPED,
+)
 from app.engine.dlna.device_server import DeviceServer
 
 
@@ -100,6 +104,24 @@ def test_idle_status_does_not_flip_state():
             "udn", r, {"status": 0, "idle": True, "volume": 30}
         )
         assert r.transport_state == TRANSPORT_STATE_PLAYING
+        assert r.notify_calls == 0
+
+    asyncio.run(run())
+
+
+def test_user_stopped_state_is_not_reverted_by_poll():
+    """用户明确 Stop 后, 云端巡检的 PLAYING/PAUSED 不得把 STOPPED 拉回去"""
+
+    async def run():
+        ds = _make_ds()
+        r = _FakeRenderer()
+        r.transport_state = TRANSPORT_STATE_STOPPED
+        r._user_stopped = True
+
+        for status in (1, 2):  # 1=PLAYING, 2=PAUSED
+            await ds._sync_renderer_state("udn", r, {"status": status})
+
+        assert r.transport_state == TRANSPORT_STATE_STOPPED
         assert r.notify_calls == 0
 
     asyncio.run(run())

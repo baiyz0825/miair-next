@@ -382,6 +382,27 @@ class MediaBuffer:
         except asyncio.TimeoutError:
             self.error = "等待响应头超时"
 
+    async def wait_for_data(
+        self, offset: int, timeout: float = 30.0
+    ) -> bool:
+        """等待从 offset 起出现新的连续数据，或下载结束/失败。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while (
+            self.contiguous_size <= offset
+            and not self.download_complete
+            and not self.error
+        ):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.05, remaining))
+        return (
+            self.contiguous_size > offset
+            or self.download_complete
+            or bool(self.error)
+        )
+
     async def wait_for_completion(self, timeout: float = 120.0):
         """等待整个下载完成"""
         try:

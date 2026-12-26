@@ -54,3 +54,17 @@ def test_next_uri_starts_prebuffering():
 
     assert renderer.next_uri == "https://media.example/next.mp3"
     assert buffered == ["https://media.example/next.mp3"]
+
+
+def test_stop_keeps_proxy_blocked_until_next_play():
+    """Stop 后保持代理屏蔽, 防止音箱立即重连循环播放"""
+
+    proxy_state = {"paused": False}
+    speaker = FakeSpeaker(proxy_state)
+    renderer = DLNARenderer("udn-test", "speaker-test", speaker)
+    renderer.abort_proxy_func = lambda _udn: proxy_state.update(paused=True)
+    renderer.resume_proxy_func = lambda _udn: proxy_state.update(paused=False)
+
+    asyncio.run(renderer.stop())
+
+    assert proxy_state["paused"] is True

@@ -69,6 +69,8 @@ class DLNARenderer:
         self.pre_buffer_func = None
         # 代理中止回调 (由 DeviceServer 注入，替代双向引用)
         self.abort_proxy_func: Callable[[str], None] | None = None
+        # 停止/切歌/重置时释放不可复用的直播缓冲
+        self.release_buffer_func: Callable[[str], None] | None = None
         # 代理恢复回调 (由 DeviceServer 注入，暂停后恢复代理访问)
         self.resume_proxy_func: Callable[[str], None] | None = None
 
@@ -153,14 +155,14 @@ class DLNARenderer:
             self._duration_probe_task.cancel()
             self._duration_probe_task = None
 
+        # 提前开始缓冲音频（在 Play 之前下载，减少等待）
+        if self.pre_buffer_func:
+            self.pre_buffer_func(uri)
         # 元数据缺失 duration 时, 从预缓冲的音频数据异步嗅探回填 (不阻塞 SOAP 响应)
         if self._track_duration <= 0 and self.probe_duration_func:
             self._duration_probe_task = asyncio.get_running_loop().create_task(
                 self._probe_track_duration(uri)
             )
-        # 提前开始缓冲音频（在 Play 之前下载，减少等待）
-        if self.pre_buffer_func:
-            self.pre_buffer_func(uri)
         await self.notify_state_change()
         return True
 
@@ -457,6 +459,8 @@ class DLNARenderer:
         # 立即中止所有活跃的媒体代理连接，防止音箱在断开后播放缓存残余
         if self.abort_proxy_func:
             self.abort_proxy_func(self.udn)
+        if self.release_buffer_func:
+            self.release_buffer_func(self.udn)
 
         # 保持代理屏蔽直到下一次 play() 主动解除。
         # 部分小爱型号收到 MiNA stop 后仍会重新拉取同一 URL 从头播放；
@@ -487,6 +491,8 @@ class DLNARenderer:
                 return
             old_state = self.transport_state
             self.transport_state = TRANSPORT_STATE_NO_MEDIA
+            if self.release_buffer_func:
+                self.release_buffer_func(self.udn)
             self.current_uri = ""
             self.current_uri_metadata = ""
             self.next_uri = ""
@@ -615,6 +621,8 @@ class DLNARenderer:
             # 先停止当前播放
             if self.abort_proxy_func:
                 self.abort_proxy_func(self.udn)
+            if self.release_buffer_func:
+                self.release_buffer_func(self.udn)
             if self.speaker:
                 await self.speaker.stop()
                 log.info(f"[{self.friendly_name}] 已停止当前播放，准备切换到下一曲")
@@ -675,6 +683,8 @@ class DLNARenderer:
             self._user_stopped = True
             if self.abort_proxy_func:
                 self.abort_proxy_func(self.udn)
+            if self.release_buffer_func:
+                self.release_buffer_func(self.udn)
             if self.speaker:
                 await self.speaker.stop()
                 log.info(f"[{self.friendly_name}] 已停止当前播放，模拟自然播完")

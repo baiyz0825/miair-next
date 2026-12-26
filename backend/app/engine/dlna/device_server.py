@@ -187,8 +187,11 @@ class DeviceServer:
         renderer.proxy_url_func = self.create_proxy_url
         renderer.seek_url_func = self.create_seek_url
         renderer.probe_duration_func = self.probe_duration
-        renderer.pre_buffer_func = self.start_buffering
+        renderer.pre_buffer_func = lambda uri, _udn=renderer.udn: self.start_buffering(
+            uri, _udn
+        )
         renderer.abort_proxy_func = self.abort_proxy_for_renderer
+        renderer.release_buffer_func = self.release_live_buffer_for_renderer
         renderer.resume_proxy_func = self.resume_proxy_for_renderer
 
     async def unregister_renderer(self, udn: str):
@@ -207,20 +210,97 @@ class DeviceServer:
         """在数据目录创建有界 spool 缓冲，避免临时文件写入 RAM 文件系统。"""
         return MediaBuffer(remote_url, temp_dir=self._buffer_temp_dir)
 
-    def start_buffering(self, remote_url: str):
+    def _register_buffer(self, buffer_id: str, buf: MediaBuffer) -> None:
+        """登记缓冲并统一记录创建时间（供周期清理使用）。"""
+        self._media_buffers[buffer_id] = buf
+        self._buffer_created_time[buffer_id] = time.time()
+
+    def _discard_live_buffer(self, buffer_id: str) -> None:
+        """回收不可跨会话复用的直播缓冲，并取消仍在其上的旧代理连接。"""
+        tasks = [
+            task
+            for task, bid in list(self._active_proxy_buffers.items())
+            if bid == buffer_id and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        self._remove_buffer(buffer_id)
+
+    def _other_renderer_uses_live_buffer(
+        self, buffer_id: str, remote_url: str, udn: str
+    ) -> bool:
+        """是否有其他音箱正在共享同一路直播缓冲（无 player_id 的同 URL）。"""
+        buf = self._media_buffers.get(buffer_id)
+        if buf is None:
+            return False
+        for other_udn, renderer in self.renderers.items():
+            if other_udn == udn:
+                continue
+            if (
+                getattr(renderer, "current_uri", "") != remote_url
+                and getattr(renderer, "next_uri", "") != remote_url
+            ):
+                continue
+            state = getattr(renderer, "transport_state", TRANSPORT_STATE_PLAYING)
+            if state in (
+                TRANSPORT_STATE_PLAYING,
+                TRANSPORT_STATE_PAUSED,
+                TRANSPORT_STATE_TRANSITIONING,
+            ):
+                return True
+            created = self._buffer_created_time.get(buffer_id, 0)
+            if (
+                not buf.served
+                and created > 0
+                and (time.time() - created) < 30
+            ):
+                return True
+        for other_udn, tasks in self._active_proxy_tasks.items():
+            if other_udn == udn:
+                continue
+            if any(
+                not task.done() and self._active_proxy_buffers.get(task) == buffer_id
+                for task in tasks
+            ):
+                return True
+        return False
+
+    def start_buffering(self, remote_url: str, udn: str = ""):
         """预缓冲：在 SetAVTransportURI 时提前开始下载"""
-        if remote_url in self._url_to_buffer:
-            buf = self._media_buffers.get(self._url_to_buffer[remote_url])
+        existing_id = self._url_to_buffer.get(remote_url)
+        if existing_id:
+            buf = self._media_buffers.get(existing_id)
             if buf and not buf.error:
-                return  # 已在缓冲
+                if not buf.is_non_reusable:
+                    return  # 可缓存定长文件直接复用
+                renderer = self.renderers.get(udn)
+                own_active = (
+                    renderer is not None
+                    and getattr(renderer, "current_uri", "") == remote_url
+                    and getattr(renderer, "transport_state", TRANSPORT_STATE_STOPPED)
+                    in (
+                        TRANSPORT_STATE_PLAYING,
+                        TRANSPORT_STATE_PAUSED,
+                        TRANSPORT_STATE_TRANSITIONING,
+                    )
+                )
+                if own_active or self._other_renderer_uses_live_buffer(
+                    existing_id, remote_url, udn
+                ):
+                    return
+                log.info(f"直播流缓冲已过期/结束，重新建立: {remote_url[:80]}...")
+                self._discard_live_buffer(existing_id)
+            elif buf:
+                self._remove_buffer(existing_id)
+            else:
+                self._url_to_buffer.pop(remote_url, None)
         if not self._cleanup_old_buffers():
             log.warning(f"缓冲资源不足，跳过预缓冲: {remote_url[:80]}...")
             return
         buffer_id = secrets.token_urlsafe(16)
         buf = self._new_media_buffer(remote_url)
-        self._media_buffers[buffer_id] = buf
+        self._register_buffer(buffer_id, buf)
         self._url_to_buffer[remote_url] = buffer_id
-        self._buffer_created_time[buffer_id] = time.time()
         asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
         log.info(f"预缓冲已启动: {remote_url[:80]}...")
 
@@ -230,10 +310,26 @@ class DeviceServer:
         if buffer_id and buffer_id in self._media_buffers:
             buf = self._media_buffers[buffer_id]
             if not buf.error:
-                token = secrets.token_urlsafe(16)
-                self._proxy_tokens[token] = (buffer_id, 0, udn)
-                url = f"http://{self.hostname}:{self.dlna_port}/media/{token}"
-                return url
+                renderer = self.renderers.get(udn)
+                resuming = (
+                    renderer is not None
+                    and getattr(renderer, "_accumulated_time", 0.0) > 0
+                )
+                expired_live = (
+                    buf.is_non_reusable
+                    and buf.download_complete
+                    and buf.served
+                    and not resuming
+                )
+                if not expired_live or self._other_renderer_uses_live_buffer(
+                    buffer_id, remote_url, udn
+                ):
+                    token = secrets.token_urlsafe(16)
+                    self._proxy_tokens[token] = (buffer_id, 0, udn)
+                    url = f"http://{self.hostname}:{self.dlna_port}/media/{token}"
+                    return url
+                log.info(f"直播流已播完，代理重建缓冲: {remote_url[:80]}...")
+                self._discard_live_buffer(buffer_id)
 
         # 创建新缓冲
         if not self._cleanup_old_buffers():
@@ -242,7 +338,7 @@ class DeviceServer:
             return remote_url
         buffer_id = secrets.token_urlsafe(16)
         buf = self._new_media_buffer(remote_url)
-        self._media_buffers[buffer_id] = buf
+        self._register_buffer(buffer_id, buf)
         self._url_to_buffer[remote_url] = buffer_id
         asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
 
@@ -269,7 +365,7 @@ class DeviceServer:
         # 即使缓冲已下载完，Chunked/VBR MP3 也可能缺少可靠时长；PyAV 只用
         # 截断前缀按首帧码率估算，会把 131 秒误判成 52 秒并在中途“自然播完”。
         # 保持 0 表示未知，让音频按真实 EOF 自然结束。
-        if buf.total_size <= 0:
+        if buf.unknown_length or buf.total_size <= 0:
             return 0.0
         deadline = time.monotonic() + timeout
         while not buf.download_complete and not buf.error:
@@ -299,7 +395,7 @@ class DeviceServer:
                 return None
             buffer_id = secrets.token_urlsafe(16)
             buf = self._new_media_buffer(original_url)
-            self._media_buffers[buffer_id] = buf
+            self._register_buffer(buffer_id, buf)
             self._url_to_buffer[original_url] = buffer_id
             # 启动下载
             asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
@@ -382,8 +478,7 @@ class DeviceServer:
             log.warning("缓冲资源不足，无法保留 Seek 结果")
             return None
         seek_bid = secrets.token_urlsafe(16)
-        self._media_buffers[seek_bid] = seek_buf
-        self._buffer_created_time[seek_bid] = time.time()
+        self._register_buffer(seek_bid, seek_buf)
 
         token = secrets.token_urlsafe(16)
         self._proxy_tokens[token] = (seek_bid, 0, udn)
@@ -739,7 +834,12 @@ class DeviceServer:
         ) + sum(self._transcode_reservations.values())
 
     def _buffer_is_in_use(self, buffer_id: str) -> bool:
-        """当前播放/下一首或 HTTP 代理请求持有的缓冲不能被淘汰。"""
+        """当前播放/下一首或 HTTP 代理请求持有的缓冲不能被淘汰。
+
+        STOPPED 且已服务过的缓冲不再长期受保护：MA 会持续保持 GENA
+        订阅，不能等 reset_to_idle 才释放。仅保留 SetAVTransportURI
+        到 Play 之间的短暂预缓冲窗口。
+        """
         if buffer_id in self._active_proxy_buffers.values():
             return True
         buf = self._media_buffers.get(buffer_id)
@@ -750,10 +850,25 @@ class DeviceServer:
         source_url = buf.remote_url
         if self._url_to_buffer.get(source_url) != buffer_id:
             return False
-        return any(
-            renderer.current_uri == source_url or renderer.next_uri == source_url
-            for renderer in self.renderers.values()
+        created = self._buffer_created_time.get(buffer_id, 0)
+        fresh_prebuffer = (
+            not buf.served and created > 0 and (time.time() - created) < 30
         )
+        for renderer in self.renderers.values():
+            if getattr(renderer, "next_uri", "") == source_url:
+                return True
+            if getattr(renderer, "current_uri", "") != source_url:
+                continue
+            state = getattr(renderer, "transport_state", TRANSPORT_STATE_PLAYING)
+            if state in (
+                TRANSPORT_STATE_PLAYING,
+                TRANSPORT_STATE_PAUSED,
+                TRANSPORT_STATE_TRANSITIONING,
+            ):
+                return True
+            if state == TRANSPORT_STATE_STOPPED and fresh_prebuffer:
+                return True
+        return False
 
     def _cleanup_by_storage(
         self, required_extra: int = 0, protected_id: str | None = None
@@ -885,6 +1000,23 @@ class DeviceServer:
         """恢复渲染器的代理访问（播放/停止时调用）"""
         self._paused_proxy_udns.discard(udn)
         self._stream_delivered.pop(udn, None)
+
+    def release_live_buffer_for_renderer(self, udn: str):
+        """停止/切歌/重置时回收该渲染器的不可复用直播缓冲。"""
+        renderer = self.renderers.get(udn)
+        if renderer is None:
+            return
+        source_url = getattr(renderer, "current_uri", "")
+        if not source_url:
+            return
+        buffer_id = self._url_to_buffer.get(source_url)
+        buf = self._media_buffers.get(buffer_id) if buffer_id else None
+        if buf is None or not buf.is_non_reusable:
+            return
+        if self._other_renderer_uses_live_buffer(buffer_id, source_url, udn):
+            return
+        log.info(f"[{udn}] 回收直播流缓冲: {source_url[:80]}...")
+        self._discard_live_buffer(buffer_id)
 
     async def _handle_default_cover(self, request: web.Request) -> web.Response:
         """通用默认封面处理器。
@@ -1047,6 +1179,8 @@ class DeviceServer:
         if not buf:
             log.warning(f"代理请求缓冲不存在: {buffer_id}")
             return web.Response(status=404, text="Buffer Not Found")
+
+        buf.served = True
 
         # 更新最后访问时间，保护缓冲不被周期清理误删
         self._buffer_last_accessed[buffer_id] = time.time()

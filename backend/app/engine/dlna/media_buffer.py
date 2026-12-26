@@ -40,6 +40,9 @@ class MediaBuffer:
         self.remote_url = remote_url
         self.content_type: str = "audio/mpeg"
         self.total_size: int = 0  # Content-Length（0 表示未知）
+        self.unknown_length: bool = False  # 上游响应头无可信长度（直播/动态流）
+        self.cacheable: bool = True  # 上游是否允许跨播放会话复用
+        self.served: bool = False  # 是否已实际向音箱提供过数据
         self.download_complete: bool = False
         self.error: str | None = None
         self._headers_event = asyncio.Event()
@@ -90,6 +93,11 @@ class MediaBuffer:
         """从文件开头起连续可读的字节数。"""
         with self._storage_lock:
             return self._contiguous_bytes
+
+    @property
+    def is_non_reusable(self) -> bool:
+        """不可跨播放会话复用的实时/动态流。"""
+        return self.unknown_length or not self.cacheable
 
     @property
     def data(self) -> bytearray:
@@ -205,6 +213,40 @@ class MediaBuffer:
         """启动后台下载任务"""
         self._download_task = asyncio.create_task(self._do_download(session))
 
+    @staticmethod
+    def _parse_content_length(value: str | None) -> int | None:
+        if not value:
+            return None
+        try:
+            size = int(value.strip())
+        except (TypeError, ValueError):
+            return None
+        return size if size > 0 else None
+
+    def _inspect_response_headers(self, headers, *, from_get: bool = False) -> None:
+        """记录内容长度/缓存能力，区分可复用定长文件与实时流。"""
+        ct = headers.get("Content-Type")
+        if ct:
+            self.content_type = ct.split(";")[0].strip()
+
+        content_length = self._parse_content_length(headers.get("Content-Length"))
+        if content_length is not None:
+            self.total_size = content_length
+            self.unknown_length = False
+        elif from_get and self.total_size <= 0:
+            self.unknown_length = True
+
+        cache_control = (headers.get("Cache-Control") or "").lower()
+        pragma = (headers.get("Pragma") or "").lower()
+        content_features = (headers.get("contentFeatures.dlna.org") or "").upper()
+        if (
+            "no-store" in cache_control
+            or "no-cache" in cache_control
+            or "no-cache" in pragma
+            or "DLNA.ORG_OP=00" in content_features
+        ):
+            self.cacheable = False
+
     async def _do_download(self, session: aiohttp.ClientSession):
         """执行受大小上限保护的下载，数据写入内存/临时文件缓冲。"""
         try:
@@ -221,16 +263,10 @@ class MediaBuffer:
                 timeout=aiohttp.ClientTimeout(total=30, connect=10),
             ) as resp:
                 if resp.status in (200, 206):
-                    ct = resp.headers.get("Content-Type")
-                    if ct:
-                        self.content_type = ct.split(";")[0].strip()
-
-                    cl = resp.headers.get("Content-Length")
-                    if cl:
-                        try:
-                            self.total_size = int(cl)
-                        except ValueError:
-                            pass
+                    self._inspect_response_headers(resp.headers)
+                    if self.total_size <= 0:
+                        # HEAD 已成功返回却没有有效长度，按未知长度流处理
+                        self.unknown_length = True
 
                     accept_ranges = resp.headers.get("Accept-Ranges", "")
                     self._supports_range = "bytes" in accept_ranges.lower()
@@ -296,6 +332,7 @@ class MediaBuffer:
             if resp.status not in (200, 206):
                 self.error = f"HTTP {resp.status}"
                 return
+            self._inspect_response_headers(resp.headers, from_get=True)
 
             async for chunk in resp.content.iter_chunked(256 * 1024):
                 if self.downloaded_size + len(chunk) > _MAX_DOWNLOAD_SIZE:
